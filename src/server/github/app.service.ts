@@ -130,7 +130,26 @@ export async function linkInstallationsFromCode(userId: string, code: string): P
         suspendedAt: inst.suspended_at ? new Date(inst.suspended_at) : null,
       },
     });
-    toBackfill.push(...(await syncRepositories(row.id)));
+
+    if (inst.suspended_at) {
+  console.warn("[github-app] Skipping suspended installation", {
+    installationId: inst.id,
+    account: inst.account.login,
+  });
+
+  continue;
+}
+
+try {
+  toBackfill.push(...(await syncRepositories(row.id)));
+} catch (error) {
+  console.error("[github-app] Installation sync failed", {
+    installationId: inst.id,
+    account: inst.account.login,
+    error,
+  });
+}
+    // toBackfill.push(...(await syncRepositories(row.id)));
   }
   await ensureGitHubLogin(userId);
   return toBackfill;
@@ -147,6 +166,14 @@ export async function syncRepositories(installationRef: string): Promise<string[
     "/installation/repositories?per_page=100",
     { token, pick: (page) => page.repositories, maxPages: Math.ceil(MAX_REPOS_PER_INSTALLATION / 100) },
   );
+
+    if (row.suspendedAt) {
+    console.info("[github-app] Skipping suspended installation", {
+      installationId: row.installationId,
+    });
+
+    return [];
+  }
 
   const existing = await db.gitHubRepository.findMany({
     where: { installationRef },
@@ -357,18 +384,39 @@ export async function handleAppEvent(event: string | null, payload: unknown): Pr
     if (!parsed.success) return { status: 400, message: "Invalid installation_repositories payload" };
     const rows = await db.gitHubInstallation.findMany({
       where: { installationId: String(parsed.data.installation.id) },
-      select: { id: true },
+      select: { id: true , suspendedAt: true, installationId: true },
     });
     const backfill: string[] = [];
-    for (const row of rows) {
-      if (parsed.data.repository_selection) {
-        await db.gitHubInstallation.update({
-          where: { id: row.id },
-          data: { repositorySelection: parsed.data.repository_selection },
-        });
-      }
-      backfill.push(...(await syncRepositories(row.id)));
+
+for (const row of rows) {
+  if (row.suspendedAt) {
+    continue;
+  }
+
+  try {
+    if (parsed.data.repository_selection) {
+      await db.gitHubInstallation.update({
+        where: { id: row.id },
+        data: {
+          repositorySelection: parsed.data.repository_selection,
+        },
+      });
     }
+
+    backfill.push(...(await syncRepositories(row.id)));
+  } catch (error) {
+    console.error("[github-app] Webhook repository sync failed", {
+      installationRef: row.id,
+      error,
+    });
+  }
+}
+
+return {
+  status: 200,
+  message: `Repositories synced for ${rows.length} link(s)`,
+  backfill,
+};
     return { status: 200, message: `Repositories synced for ${rows.length} link(s)`, backfill };
   }
 
